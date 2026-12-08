@@ -64,3 +64,16 @@ def test_get_host_returns_endpoint(sandbox):
 def test_list_running_includes_sandbox(sandbox, region):
     ids = {info.sandbox_id for info in Sandbox.list(backend="microvm", region_name=region)}
     assert sandbox.sandbox_id in ids
+
+
+def test_native_pause_resume_keeps_memory(sandbox, region):
+    """Suspend/resume keeps a running process and in-memory kernel state."""
+    sandbox.run_code("kept = 41 + 1")
+    sandbox.commands.run("sleep 3600", background=True)
+    sid = sandbox.pause()
+    assert sid == sandbox.sandbox_id
+    resumed = Sandbox.resume(sid, backend="microvm", region_name=region)
+    assert resumed.sandbox_id == sid
+    assert resumed.run_code("print(kept)").logs.stdout == ["42\n"]
+    # The minimal image has no `ps`; the agent server's process registry is enough.
+    assert any("sleep 3600" in p.cmd for p in resumed.commands.list())

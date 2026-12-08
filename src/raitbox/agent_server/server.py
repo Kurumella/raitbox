@@ -51,7 +51,7 @@ app = FastAPI(title="RaitBox agent server", version="0.1.0")
 HOOK_PREFIX = "/aws/lambda-microvms/runtime/v1"
 
 # Per-VM identity, (re)generated in the /run hook for snapshot safety.
-_STATE: dict[str, Any] = {"microvm_id": None, "instance_secret": None}
+_STATE: dict[str, Any] = {"microvm_id": None, "instance_secret": None, "mounts": []}
 
 # Persistent namespace for stateful run_code (Jupyter-like), per E2B semantics.
 _KERNEL_GLOBALS: dict[str, Any] = {"__name__": "__main__"}
@@ -173,7 +173,8 @@ class ComputerReq(BaseModel):
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "microvm_id": _STATE["microvm_id"]}
+    # ``mounts`` reports each /run-hook volume mount so the client can fail fast.
+    return {"ok": True, "microvm_id": _STATE["microvm_id"], "mounts": _STATE["mounts"]}
 
 
 # -- code execution --------------------------------------------------------
@@ -698,7 +699,14 @@ class _ComputerUse:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            time.sleep(1.0)
+            # Wait for the X socket (first start can take several seconds); callers
+            # read the geometry or take a screenshot right after start().
+            sock = Path(f"/tmp/.X11-unix/X{self.DISPLAY.lstrip(':')}")  # noqa: S108 - X socket
+            deadline = time.time() + 15
+            while time.time() < deadline and not sock.exists():
+                if self._xvfb.poll() is not None:
+                    break  # Xvfb exited (e.g. display already taken by another server)
+                time.sleep(0.2)
         return {"running": True, "display": self.DISPLAY}
 
     def stop(self) -> dict[str, Any]:
@@ -789,21 +797,38 @@ def hook_validate() -> dict[str, Any]:
     return {"status": "ok"}
 
 
-def _mount_volume(m: dict) -> None:
-    """Best-effort EFS mount inside the VM (needs a VPC egress connector + nfs)."""
+def _mount_volume(m: dict) -> str | None:
+    """Mount an EFS volume inside the VM; returns an error message, or None on success.
+
+    Needs the NFS client in the image, mount privilege, and a network path to
+    the file system's VPC.
+    """
     path = m.get("mount_path")
     fs = m.get("file_system_id")
-    if not path or not fs:
-        return
-    src = f"{fs}.efs.{m.get('region') or ''}.amazonaws.com:/{(m.get('subpath') or '').lstrip('/')}"
+    if not path or not fs or not m.get("region"):
+        return "mount needs file_system_id, mount_path and region"
+    src = f"{fs}.efs.{m['region']}.amazonaws.com:/{(m.get('subpath') or '').lstrip('/')}"
     Path(path).mkdir(parents=True, exist_ok=True)
-    subprocess.run(
+    proc = subprocess.run(
         ["mount", "-t", "nfs4", "-o", "nfsvers=4.1", src, path],
         capture_output=True,
         text=True,
         check=False,
         timeout=60,
     )
+    if proc.returncode != 0:
+        return (proc.stderr or proc.stdout).strip() or f"mount exited {proc.returncode}"
+    return None
+
+
+def _mount_all(mounts: list[dict]) -> None:
+    """Mount each volume in turn, recording the outcome for ``/health``."""
+    for i, m in enumerate(mounts):
+        try:
+            err = _mount_volume(m)
+        except Exception as e:  # noqa: BLE001 - reported to the client instead
+            err = f"{type(e).__name__}: {e}"
+        _STATE["mounts"][i].update(pending=False, ok=err is None, error=err)
 
 
 @app.post(f"{HOOK_PREFIX}/run")
@@ -818,9 +843,16 @@ def hook_run(req: RunHookReq) -> dict[str, Any]:
             payload = {}
         for k, v in (payload.get("envs") or {}).items():
             os.environ[str(k)] = str(v)
-        for m in payload.get("mounts") or []:
-            with contextlib.suppress(Exception):  # mounting is best-effort
-                _mount_volume(m)
+        mounts = list(payload.get("mounts") or [])
+        # The run hook has a short service-side timeout, and an NFS mount can take
+        # longer, so mount in the background and never fail the hook. The client
+        # polls /health until every mount reports ok or an error.
+        _STATE["mounts"] = [
+            {"mount_path": m.get("mount_path"), "pending": True, "ok": False, "error": None}
+            for m in mounts
+        ]
+        if mounts:
+            threading.Thread(target=_mount_all, args=(mounts,), daemon=True).start()
     return {"status": "running"}
 
 

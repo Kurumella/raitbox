@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 from typing import Any
 
+import pytest
+
 from raitbox.tooling import build_image as bi
 from raitbox.tooling.image import Image
 
@@ -75,7 +77,7 @@ class FakeMV:
 def test_list_images_paginates():
     imgs = bi.list_images(client=FakeMV())
     assert [i["arn"] for i in imgs] == ["arn:a", "arn:b"]
-    assert imgs[0] == {"name": "a", "arn": "arn:a", "state": "CREATED"}
+    assert imgs[0] == {"name": "a", "arn": "arn:a", "state": "CREATED", "latest_version": None}
 
 
 def test_delete_image():
@@ -124,3 +126,138 @@ def test_cli_egress_defaults_to_none(monkeypatch):
     )
     bi.main()
     assert captured["egress_connectors"] is None
+
+
+class FakeBuildMV:
+    """Records create/update calls; builds finish immediately."""
+
+    def __init__(self) -> None:
+        self.created: dict[str, Any] = {}
+        self.updated: dict[str, Any] = {}
+
+    def create_microvm_image(self, **kw: Any):
+        self.created = kw
+        return {"imageArn": "arn:img"}
+
+    def update_microvm_image(self, **kw: Any):
+        self.updated = kw
+        return {"imageArn": kw["imageIdentifier"], "imageVersion": "2"}
+
+    def get_microvm_image(self, **kw: Any):
+        return {"state": "UPDATED" if self.updated else "CREATED"}
+
+    def get_microvm_image_version(self, **kw: Any):
+        self.version_polls = getattr(self, "version_polls", 0) + 1
+        return {"state": "IN_PROGRESS" if self.version_polls < 2 else "SUCCESSFUL"}
+
+
+class _FakeSession:
+    def __init__(self, mv: FakeBuildMV) -> None:
+        self.mv = mv
+        self.region_name = "us-east-1"
+
+    def client(self, name: str):
+        if name == "s3":
+
+            class _S3:
+                def put_object(self, **kw: Any):
+                    return {}
+
+            return _S3()
+        return self.mv
+
+
+def _build(monkeypatch, **kw: Any) -> FakeBuildMV:
+    mv = FakeBuildMV()
+    monkeypatch.setattr(bi.boto3, "Session", lambda **_: _FakeSession(mv))
+    bi.build_image(name="img", code_bucket="b", build_role_arn="arn:role", poll_interval=0, **kw)
+    return mv
+
+
+def test_build_sets_architecture_and_memory(monkeypatch):
+    mv = _build(monkeypatch, architecture="X86_64", minimum_memory_mib=4096, base_image_version="7")
+    assert mv.created["cpuConfigurations"] == [{"architecture": "X86_64"}]
+    assert mv.created["resources"] == [{"minimumMemoryInMiB": 4096}]
+    assert mv.created["baseImageVersion"] == "7"
+
+
+def test_build_accepts_agentcore_arm64_spelling(monkeypatch):
+    mv = _build(monkeypatch, architecture="ARM64")
+    assert mv.created["cpuConfigurations"] == [{"architecture": "ARM_64"}]
+
+
+def test_build_with_image_arn_creates_new_version(monkeypatch):
+    mv = _build(monkeypatch, image_arn="arn:existing")
+    assert mv.created == {}
+    assert mv.updated["imageIdentifier"] == "arn:existing"
+    assert "name" not in mv.updated  # name is fixed at creation
+
+
+class FakeVersionsMV:
+    def list_microvm_image_versions(self, **kw: Any):
+        assert kw["imageIdentifier"] == "arn:img"
+        if kw.get("nextToken"):
+            return {"items": [{"imageVersion": "2", "state": "SUCCESSFUL", "status": "ACTIVE"}]}
+        return {
+            "items": [{"imageVersion": "1", "state": "SUCCESSFUL", "status": "INACTIVE"}],
+            "nextToken": "t",
+        }
+
+    def list_managed_microvm_images(self, **kw: Any):
+        return {"items": [{"imageArn": "arn:aws:lambda:us-east-1:aws:microvm-image:al2023-1"}]}
+
+    def list_managed_microvm_image_versions(self, **kw: Any):
+        return {
+            "items": [
+                {
+                    "imageVersion": "5",
+                    "status": "AVAILABLE",
+                    "supportedCpuConfigurations": [
+                        {"architecture": "ARM_64"},
+                        {"architecture": "X86_64"},
+                    ],
+                }
+            ]
+        }
+
+
+def test_list_image_versions_paginates():
+    versions = bi.list_image_versions("arn:img", client=FakeVersionsMV())
+    assert [(v["version"], v["status"]) for v in versions] == [("1", "INACTIVE"), ("2", "ACTIVE")]
+
+
+def test_list_managed_images_and_versions():
+    mv = FakeVersionsMV()
+    (base,) = bi.list_managed_images(client=mv)
+    assert base.endswith(":microvm-image:al2023-1")
+    assert bi.list_managed_image_versions(base, client=mv) == [
+        {"version": "5", "status": "AVAILABLE", "architectures": ["ARM_64", "X86_64"]}
+    ]
+
+
+def test_cli_requires_build_args_unless_listing(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["build_image", "--name", "i"])
+    with pytest.raises(SystemExit):
+        bi.main()
+
+
+def test_rebuild_waits_for_the_new_version(monkeypatch):
+    mv = _build(monkeypatch, image_arn="arn:existing")
+    # Image-level state already says UPDATED; the version is polled until SUCCESSFUL.
+    assert mv.version_polls == 2
+
+
+def test_rebuild_raises_when_version_fails(monkeypatch):
+    mv = FakeBuildMV()
+    mv.get_microvm_image_version = lambda **kw: {"state": "FAILED", "stateReason": "dnf error"}
+    monkeypatch.setattr(bi.boto3, "Session", lambda **_: _FakeSession(mv))
+    with pytest.raises(RuntimeError, match="dnf error"):
+        bi.build_image(
+            name="i", code_bucket="b", build_role_arn="r", image_arn="arn:x", poll_interval=0
+        )
+
+
+def test_build_sets_os_capabilities(monkeypatch):
+    mv = _build(monkeypatch, os_capabilities=["ALL"])
+    assert mv.created["additionalOsCapabilities"] == ["ALL"]
+    assert "additionalOsCapabilities" not in _build(monkeypatch).created

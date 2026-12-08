@@ -61,3 +61,54 @@ def test_backend_list_running_paginates_and_maps():
     infos = CI.list_running(client=client)
     assert infos and infos[0].template == "aws.codeinterpreter.v1"
     assert infos[0].state == "READY"
+
+
+class _MountedCI(FakeCIClient):
+    """writeFiles/readFiles reject paths outside the workspace (live behaviour);
+    executeCode really runs the generated Python, so the fallback is exercised."""
+
+    def _reject(self) -> list[dict]:
+        text = "Invalid file path: potential path traversal detected"
+        return [{"result": {"content": [{"type": "text", "text": text}], "isError": True}}]
+
+    def _op_writeFiles(self, args: dict) -> list[dict]:
+        return self._reject()
+
+    def _op_readFiles(self, args: dict) -> list[dict]:
+        return self._reject()
+
+    def _op_executeCode(self, args: dict) -> list[dict]:
+        import contextlib
+        import io
+        import traceback
+
+        self.code_args.append(args)
+        out, err, code = io.StringIO(), "", 0
+        try:
+            with contextlib.redirect_stdout(out):
+                exec(args["code"], {})
+        except Exception:
+            err, code = traceback.format_exc(), 1
+        structured = {"stdout": out.getvalue().rstrip("\n"), "stderr": err, "exitCode": code}
+        return [{"result": {"content": [], "structuredContent": structured, "isError": bool(code)}}]
+
+
+def test_files_outside_workspace_fall_back_to_code(tmp_path):
+    sbx = _sbx(_MountedCI())
+    target = str(tmp_path / "mnt" / "data" / "hello.txt")
+    sbx.files.write(target, "hi from a mount\n")
+    assert (tmp_path / "mnt" / "data" / "hello.txt").read_text() == "hi from a mount\n"
+    assert sbx.files.read(target) == "hi from a mount\n"
+    blob = bytes(range(256))
+    sbx.files.write(target, blob)
+    assert sbx.files.read(target, format="bytes") == bytearray(blob)
+
+
+def test_files_outside_workspace_missing_raises(tmp_path):
+    import pytest
+
+    from raitbox.core.errors import FileNotFoundException
+
+    sbx = _sbx(_MountedCI())
+    with pytest.raises(FileNotFoundException):
+        sbx.files.read(str(tmp_path / "nope.txt"))

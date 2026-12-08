@@ -8,6 +8,7 @@ These dataclasses match the field names and semantics of
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -227,22 +228,51 @@ class FilesystemEvent:
     type: str
 
 
+# (method, url, headers, has_body) -> headers carrying a fresh SigV4 signature.
+RequestSigner = Callable[[str, str, "dict[str, str] | None", bool], "dict[str, str]"]
+
+
 @dataclass
 class PreviewLink:
     """A reachable URL for a port inside a sandbox (``get_preview_link``).
 
-    RaitBox authenticates previews with a short-lived, port-scoped token sent in
-    the ``X-aws-proxy-auth`` header. Attach ``.headers`` to your HTTP request; the
-    token expires and can be re-fetched by calling ``get_preview_link`` again.
+    Two auth styles, depending on the backend:
+
+    * ``microvm`` — a short-lived, port-scoped token sent in the
+      ``X-aws-proxy-auth`` header. Attach ``.headers``; re-fetch the link when the
+      token expires.
+    * ``agentcore-runtime`` session endpoints — every request must carry its own
+      AWS SigV4 signature (the URL alone grants nothing). ``.headers`` signs a
+      ``GET`` of ``url``; for any other request call :meth:`sign_request`.
     """
 
     url: str
     token: str
     port: int
+    signer: RequestSigner | None = field(default=None, repr=False, compare=False)
 
     @property
     def headers(self) -> dict[str, str]:
+        if self.signer is not None:
+            return self.signer("GET", self.url, None, False)
         return {"X-aws-proxy-auth": self.token, "X-aws-proxy-port": str(self.port)}
+
+    def sign_request(
+        self,
+        method: str = "GET",
+        url: str | None = None,
+        headers: dict[str, str] | None = None,
+        *,
+        has_body: bool = False,
+    ) -> dict[str, str]:
+        """Auth headers for one request to ``url`` (default: the link's url).
+
+        For SigV4 links the body is not signed: attach it after signing. Token
+        links return the same static headers for any request.
+        """
+        if self.signer is None:
+            return {**(headers or {}), **self.headers}
+        return self.signer(method, url or self.url, headers, has_body)
 
 
 @dataclass
@@ -260,12 +290,19 @@ class Volume:
 
 @dataclass
 class VolumeMount:
-    """A volume attached to a sandbox at ``mount_path`` (subset of an E2B mount)."""
+    """A volume attached to a sandbox at ``mount_path`` (subset of an E2B mount).
+
+    ``microvm`` mounts an EFS file system id (``volume_id``) from inside the VM.
+    ``agentcore-ci`` has the service mount it: ``volume_id`` is the EFS or S3
+    Files *file system ARN*, ``access_point`` the access point ARN, and ``kind``
+    is ``"efs"`` or ``"s3files"``.
+    """
 
     volume_id: str
     mount_path: str
     subpath: str | None = None
     kind: str = "efs"
+    access_point: str | None = None
 
 
 @dataclass

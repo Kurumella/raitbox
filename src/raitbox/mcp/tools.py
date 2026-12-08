@@ -3,7 +3,7 @@
 ``RaitboxTools`` owns a small registry of live sandboxes keyed by id and turns
 each MCP tool call into a ``Sandbox`` operation. It is deliberately independent
 of the MCP framework so it can be unit-tested directly; ``build_server`` binds
-the methods to a ``FastMCP`` instance.
+the methods to an MCP server (``MCPServer`` / ``FastMCP``).
 """
 
 from __future__ import annotations
@@ -102,7 +102,7 @@ class RaitboxTools:
     # -- registration ------------------------------------------------------
 
     def register(self, server: Any) -> None:
-        """Register every tool method on a FastMCP-style ``server`` via ``@tool``."""
+        """Register every tool method on an MCP server (``MCPServer``/``FastMCP``)."""
         for name in (
             "create_sandbox",
             "run_code",
@@ -117,9 +117,19 @@ class RaitboxTools:
 
 
 def build_server(name: str = "raitbox", **create_defaults: Any) -> Any:
-    """Build a ``FastMCP`` server exposing the RaitBox sandbox tools."""
-    from mcp.server.fastmcp import FastMCP
+    """Build an MCP server exposing the RaitBox sandbox tools.
 
-    server = FastMCP(name)
+    Uses ``MCPServer`` (mcp 2.x) and falls back to ``FastMCP`` (mcp 1.x); both
+    take a name, register tools with ``@server.tool(name=...)`` and default to
+    the stdio transport in ``run()``.
+    """
+    try:
+        from mcp.server.mcpserver import MCPServer
+
+        server: Any = MCPServer(name)
+    except ImportError:  # mcp 1.x (imported dynamically: 2.x has no FastMCP)
+        import importlib
+
+        server = importlib.import_module("mcp.server.fastmcp").FastMCP(name)
     RaitboxTools(**create_defaults).register(server)
     return server

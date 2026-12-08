@@ -36,9 +36,9 @@ runtime = ["bedrock-agentcore>=0.1"]
 server = ["fastapi>=0.110", "uvicorn>=0.29"]
 # Expose sandboxes to MCP clients (Claude Desktop, etc.) via `python -m raitbox.mcp`.
 mcp = ["mcp>=1.2"]
-# Dependencies for the LangGraph + Bedrock example (examples/langgraph_*).
-# Uses the Bedrock OpenAI-compatible Responses API via langchain-openai.
-examples = ["langgraph>=0.2", "langchain-openai>=0.2", "langchain-core>=0.3", "openai>=1.40"]
+# Dependencies for notebook 11 (LangChain create_agent + Bedrock's OpenAI-compatible
+# Responses API via langchain-openai).
+examples = ["langchain>=1.0", "langgraph>=0.2", "langchain-openai>=0.2", "langchain-core>=0.3", "openai>=1.40"]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.23",
@@ -60,9 +60,9 @@ where = ["src"]
 include = ["raitbox*"]
 
 [tool.setuptools.package-data]
-# Ship the PEP 561 typing marker and the MicroVM image build context.
+# Ship the PEP 561 typing marker and the MicroVM / Runtime image build contexts.
 raitbox = ["py.typed"]
-"raitbox.agent_server" = ["Dockerfile", "requirements.txt"]
+"raitbox.agent_server" = ["Dockerfile", "Dockerfile.runtime", "requirements.txt"]
 
 [tool.pytest.ini_options]
 markers = [
@@ -70,6 +70,9 @@ markers = [
 ]
 addopts = "-m 'not integration'"
 testpaths = ["tests"]
+# Tests import shared fakes as ``tests.conftest``; make the repo root importable
+# so a bare ``pytest`` works, not only ``python -m pytest``.
+pythonpath = ["."]
 asyncio_mode = "auto"
 
 [tool.ruff]

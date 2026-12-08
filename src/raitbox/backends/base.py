@@ -89,6 +89,33 @@ class Backend(ABC):
     @abstractmethod
     def kill(self) -> bool: ...
 
+    # -- native pause / resume ---------------------------------------------
+    # Backends whose substrate can stop a sandbox and later bring the *same*
+    # sandbox back (MicroVM suspend/resume, Runtime session storage) override
+    # these. ``Sandbox.pause()`` prefers the native path and falls back to the
+    # S3 file snapshot in ``core.persistence`` when it is unavailable.
+
+    def supports_native_pause(self) -> bool:
+        """True if :meth:`native_pause` keeps this sandbox resumable."""
+        return False
+
+    def native_pause(self) -> None:
+        """Stop billing for compute but keep the sandbox resumable by id."""
+        raise NotSupportedError(f"{self.name}: native pause is not supported")
+
+    @classmethod
+    def native_resume(
+        cls,
+        sandbox_id: str,
+        *,
+        region_name: str | None = None,
+        profile_name: str | None = None,
+        client: Any | None = None,
+        **kwargs: Any,
+    ) -> Backend | None:
+        """Bring a natively paused sandbox back; ``None`` if ``sandbox_id`` isn't one."""
+        return None
+
     def set_timeout(self, timeout: int) -> None:
         raise NotSupportedError(f"{self.name}: set_timeout is not supported")
 

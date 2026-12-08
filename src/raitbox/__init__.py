@@ -1,11 +1,12 @@
 """RaitBox — E2B-compatible agent sandbox SDK backed by AWS.
 
-Sandboxes run in your own AWS account on one of three backends (selected via
+Sandboxes run in your own AWS account on one of these backends (selected via
 ``backend=`` or ``RAITBOX_BACKEND``):
 
   - ``agentcore-ci``       Bedrock AgentCore Code Interpreter (default; best run_code)
   - ``agentcore-runtime``  Bedrock AgentCore Runtime (best commands + shell)
   - ``microvm``            AWS Lambda MicroVMs (full-OS Firecracker VMs)
+  - ``agentcore-browser``  Bedrock AgentCore Browser (managed browser; computer_use only)
 
 Drop-in usage::
 

@@ -40,6 +40,8 @@ from ..core.types import (
 )
 
 DEFAULT_TIMEOUT = 300  # seconds; mirrors E2B's default sandbox timeout
+# Backends that accept per-sandbox ``volume_mounts``.
+_MOUNT_BACKENDS = {"microvm", "agentcore-ci", "agentcore-browser"}
 
 # The E2B API defines ``.list()`` methods on Sandbox/files/commands, which would
 # shadow the builtin ``list`` in return annotations; alias it to keep both.
@@ -80,6 +82,7 @@ class Sandbox:
         secrets: dict[str, str] | None = None,
         volume_mounts: list[VolumeMount] | None = None,
         _backend: Backend | None = None,
+        _register: bool = True,
         **kwargs: Any,
     ) -> None:
         if _backend is not None:
@@ -92,9 +95,13 @@ class Sandbox:
                 resolved_secrets = resolve_secrets(secrets, region_name, profile_name)
                 envs = {**resolved_secrets, **(envs or {})}
             backend_name = resolve_backend(backend)
-            if volume_mounts and backend_name != "microvm":
+            if volume_mounts and backend_name not in _MOUNT_BACKENDS:
                 raise NotSupportedError(
-                    f"{backend_name}: volume_mounts require the microvm backend (EFS)."
+                    f"{backend_name}: volume_mounts need the microvm (EFS), "
+                    "agentcore-ci or agentcore-browser (EFS / S3 Files access points) "
+                    "backend. On "
+                    "agentcore-runtime, mounts are runtime settings: see "
+                    "raitbox.tooling.deploy_runtime."
                 )
             backend_cls = get_backend(backend_name)
             with span("raitbox.sandbox.create", **{"raitbox.backend": backend_name}):
@@ -109,7 +116,9 @@ class Sandbox:
                     **kwargs,
                 )
         self.sandbox_id = self._backend.sandbox_id
-        registry.register(self.sandbox_id, self._safe_kill)
+        self._paused = False
+        if _register:  # one-shot static lookups don't own the sandbox
+            registry.register(self.sandbox_id, self._safe_kill)
         self.files = Filesystem(self._backend)
         self.commands = Commands(self._backend)
         self.pty = Pty(self._backend)
@@ -139,7 +148,13 @@ class Sandbox:
         profile_name: str | None = None,
         **kwargs: Any,
     ) -> Sandbox:
-        """Reconnect to an existing sandbox by id."""
+        """Reconnect to an existing sandbox by id.
+
+        ``resume=False`` (microvm) attaches without waking a suspended VM; the
+        sandbox is then treated as paused (not killed on context exit/atexit
+        unless it is running again by then).
+        """
+        register = kwargs.pop("_register", True)
         backend_cls = get_backend(resolve_backend(backend))
         b = backend_cls.attach(
             sandbox_id,
@@ -147,7 +162,10 @@ class Sandbox:
             profile_name=profile_name,
             **kwargs,
         )
-        return cls(_backend=b)
+        sbx = cls(_backend=b, _register=register)
+        if kwargs.get("resume") is False:
+            sbx._paused = True
+        return sbx
 
     @staticmethod
     def list(
@@ -221,7 +239,7 @@ class Sandbox:
     def kill(self, *, request_timeout: float | None = None, **kwargs: Any) -> bool:
         """Stop a sandbox. ``sbx.kill()`` or static ``Sandbox.kill(sandbox_id)``."""
         if isinstance(self, str):  # static form: Sandbox.kill("sbx-id")
-            return Sandbox.connect(self, **kwargs).kill()
+            return Sandbox.connect(self, resume=False, _register=False, **kwargs).kill()
         killed = self._backend.kill()
         registry.unregister(self.sandbox_id)
         events_mod.emit(
@@ -230,7 +248,19 @@ class Sandbox:
         )
         return killed
 
+    def _still_paused(self) -> bool:
+        """Paused and not woken since (MicroVM auto-resume / Runtime calls resume it)."""
+        if not self._paused:
+            return False
+        try:
+            return not self._backend.is_running()
+        except Exception:  # noqa: BLE001 - can't tell: keep it (never kill a pause by accident)
+            return True
+
     def _safe_kill(self) -> None:
+        if self._still_paused():
+            registry.unregister(self.sandbox_id)  # paused on purpose: keep it
+            return
         try:
             self._backend.kill()
         finally:
@@ -239,18 +269,18 @@ class Sandbox:
     def set_timeout(self, timeout: int = DEFAULT_TIMEOUT, **kwargs: Any) -> None:
         """``sbx.set_timeout(t)`` or static ``Sandbox.set_timeout(sandbox_id, t)``."""
         if isinstance(self, str):  # static form
-            Sandbox.connect(self, **kwargs).set_timeout(timeout)
+            Sandbox.connect(self, resume=False, _register=False, **kwargs).set_timeout(timeout)
             return
         self._backend.set_timeout(timeout)
 
     def is_running(self, **kwargs: Any) -> bool:
         if isinstance(self, str):
-            return Sandbox.connect(self, **kwargs).is_running()
+            return Sandbox.connect(self, resume=False, _register=False, **kwargs).is_running()
         return self._backend.is_running()
 
     def get_info(self, **kwargs: Any) -> SandboxInfo:
         if isinstance(self, str):
-            return Sandbox.connect(self, **kwargs).get_info()
+            return Sandbox.connect(self, resume=False, _register=False, **kwargs).get_info()
         return self._backend.get_info()
 
     def get_host(self, port: int) -> str:
@@ -328,7 +358,10 @@ class Sandbox:
         return self
 
     def __exit__(self, *exc: object) -> None:
-        self.kill()
+        # A natively paused sandbox is kept on purpose; only kill() destroys it.
+        # If it was used (and so resumed) after pause(), it is live again: kill it.
+        if not self._still_paused():
+            self.kill()
 
     # -- code execution ----------------------------------------------------
 
@@ -398,13 +431,41 @@ class Sandbox:
         self._contexts.pop(context.id, None)
         self._backend.remove_code_context(context)
 
-    # -- pause / resume (S3 file snapshot) ---------------------------------
+    # -- pause / resume ----------------------------------------------------
+    # Native where the substrate supports it (``microvm`` suspend/resume keeps
+    # memory + disk; ``agentcore-runtime`` with session storage keeps the mounted
+    # files), otherwise an S3 file snapshot. Passing ``bucket=`` always forces the
+    # S3 snapshot.
 
     def pause(self, bucket: str | None = None) -> str:
-        """Snapshot files to S3 and stop the sandbox; returns the id for resume.
+        """Pause the sandbox and return the id to pass to :meth:`resume`.
 
-        Files survive; in-memory/kernel state does not.
+        * ``microvm``: suspends the MicroVM. Memory, running processes and disk
+          all survive; ``Sandbox.resume(id)`` or ``Sandbox.connect(id)`` brings
+          it back. A suspended VM is terminated after the idle policy's
+          ``suspendedDurationSeconds`` (RaitBox default: 1 hour).
+        * ``agentcore-runtime`` on a runtime with session storage (or a
+          per-session S3 mount): stops the session; files under the persistent
+          mount survive, everything else (memory, ``/tmp``) does not.
+        * otherwise, or when ``bucket`` is given: copies the working directory's
+          files to S3 and kills the sandbox. Those files survive; memory does not.
+
+        A configured ``RAITBOX_SNAPSHOT_BUCKET`` never overrides a native pause:
+        the S3 snapshot only covers the working directory, so it would drop the
+        files a native pause keeps (e.g. Runtime session storage).
         """
+        native = bucket is None and self._backend.supports_native_pause()
+        if native:
+            self._backend.native_pause()
+            # Stays registered: the atexit guard skips it while paused, but still
+            # reclaims it if it was used (and so resumed) afterwards.
+            self._paused = True
+            events_mod.emit(
+                "sandbox.paused",
+                {"sandbox_id": self.sandbox_id, "backend": self._backend.name},
+            )
+            return self.sandbox_id
+
         from ..core.persistence import save_snapshot
 
         sandbox_id = save_snapshot(self._backend, bucket=bucket)
@@ -418,12 +479,34 @@ class Sandbox:
         bucket: str | None = None,
         *,
         backend: str | None = None,
+        region_name: str | None = None,
+        profile_name: str | None = None,
         **kwargs: Any,
     ) -> Sandbox:
-        """Start a fresh sandbox and restore files from an S3 snapshot."""
-        from ..core.persistence import load_snapshot
+        """Resume a paused sandbox by the id :meth:`pause` returned.
 
-        sbx = cls.create(backend=backend, **kwargs)
+        Tries the backend's native resume first (unless ``bucket`` is given);
+        if ``sandbox_id`` is not a natively paused sandbox, starts a fresh
+        sandbox and restores files from the S3 snapshot.
+        """
+        from ..core.persistence import load_snapshot, snapshot_exists
+
+        backend_name = resolve_backend(backend)
+        if bucket is None and not snapshot_exists(sandbox_id):
+            backend_cls = get_backend(backend_name)
+            b = backend_cls.native_resume(
+                sandbox_id, region_name=region_name, profile_name=profile_name, **kwargs
+            )
+            if b is not None:
+                sbx = cls(_backend=b)
+                events_mod.emit(
+                    "sandbox.resumed", {"sandbox_id": sbx.sandbox_id, "backend": b.name}
+                )
+                return sbx
+
+        sbx = cls.create(
+            backend=backend_name, region_name=region_name, profile_name=profile_name, **kwargs
+        )
         load_snapshot(sbx._backend, sandbox_id, bucket=bucket)
         return sbx
 

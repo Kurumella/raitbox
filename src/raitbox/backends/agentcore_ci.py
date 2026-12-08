@@ -12,13 +12,22 @@ over for E2B parity:
   output in the ``stderr`` field — RaitBox re-exposes that as ``stdout``; and
 * ``executeCode`` drops the newline ``print`` normally emits — RaitBox re-adds it.
 
-``template`` chooses the interpreter id (default ``aws.codeinterpreter.v1``);
-``timeout`` becomes the idle ``sessionTimeoutSeconds`` (the service caps a session
-at eight hours). There is no inbound network path, so ``get_host`` is unsupported.
+``template`` chooses the interpreter id (default ``aws.codeinterpreter.v1``; make
+a custom one with network/storage settings via
+``raitbox.tooling.code_interpreter.create_code_interpreter``); ``timeout`` becomes
+the idle ``sessionTimeoutSeconds`` (the service caps a session at eight hours).
+There is no inbound network path, so ``get_host`` is unsupported.
+
+Per-session options: ``volume_mounts=[VolumeMount(fs_arn, "/mnt/data",
+kind="efs"|"s3files", access_point=ap_arn)]`` has the service mount EFS / S3 Files
+access points (custom interpreter with ``network_mode="VPC"`` only), and
+``certificates=[secret_arn, ...]`` installs CA certificates stored in Secrets
+Manager (for TLS-intercepting proxies / private CAs).
 """
 
 from __future__ import annotations
 
+import base64
 import shlex
 import uuid
 from collections.abc import Callable
@@ -30,6 +39,7 @@ import boto3
 from ..core.errors import (
     AuthenticationException,
     FileNotFoundException,
+    InvalidArgumentException,
     NotFoundException,
     RateLimitException,
     SandboxException,
@@ -47,6 +57,54 @@ from ..core.types import (
 from .base import Backend
 
 DEFAULT_IDENTIFIER = "aws.codeinterpreter.v1"
+_MAX_MOUNTS = 10
+_FS_KINDS = {"efs": "efsConfiguration", "s3files": "s3FilesConfiguration"}
+
+
+def filesystem_configurations(mounts: list[Any]) -> list[dict[str, Any]]:
+    """Translate ``VolumeMount``s into the AgentCore ``filesystemConfigurations`` shape.
+
+    Shared by Code Interpreter sessions/resources and Browser sessions, which use
+    the same ``efsConfiguration`` / ``s3FilesConfiguration`` members.
+    """
+    if len(mounts) > _MAX_MOUNTS:
+        raise InvalidArgumentException(f"at most {_MAX_MOUNTS} volume_mounts are allowed")
+    configs: list[dict[str, Any]] = []
+    for m in mounts:
+        member = _FS_KINDS.get(m.kind)
+        if member is None:
+            raise InvalidArgumentException(
+                f"volume kind {m.kind!r} is not mountable here; use one of {sorted(_FS_KINDS)}"
+            )
+        if m.subpath:
+            raise InvalidArgumentException(
+                "AgentCore mounts the whole access point; scope it with the access "
+                f"point's root directory instead of subpath={m.subpath!r}"
+            )
+        if not m.access_point:
+            raise InvalidArgumentException(
+                "AgentCore mounts need VolumeMount(volume_id=<file system ARN>, "
+                "access_point=<access point ARN>, ...)"
+            )
+        if not (6 <= len(m.mount_path) <= 200):
+            raise InvalidArgumentException(
+                f"mount_path must be 6-200 characters (e.g. /mnt/data): {m.mount_path!r}"
+            )
+        configs.append(
+            {
+                member: {
+                    "fileSystemArn": m.volume_id,
+                    "accessPointArn": m.access_point,
+                    "mountPath": m.mount_path,
+                }
+            }
+        )
+    return configs
+
+
+def certificate_locations(secret_arns: list[str]) -> list[dict[str, Any]]:
+    """CA certificates held in Secrets Manager, in the AgentCore ``certificates`` shape."""
+    return [{"location": {"secretsManager": {"secretArn": arn}}} for arn in secret_arns]
 
 
 @dataclass
@@ -138,15 +196,30 @@ class AgentCoreCodeInterpreterBackend(Backend):
         region_name: str | None,
         profile_name: str | None,
         client: Any | None = None,
+        volume_mounts: list[Any] | None = None,
+        certificates: list[str] | None = None,
         **kwargs: Any,
     ) -> AgentCoreCodeInterpreterBackend:
         identifier = template or DEFAULT_IDENTIFIER
+        params: dict[str, Any] = {
+            "codeInterpreterIdentifier": identifier,
+            "name": f"raitbox-{uuid.uuid4().hex[:8]}",
+            "sessionTimeoutSeconds": timeout,
+        }
+        if volume_mounts:
+            if identifier == DEFAULT_IDENTIFIER:
+                raise InvalidArgumentException(
+                    "agentcore-ci: volume_mounts need a custom interpreter with "
+                    "network_mode='VPC' (the default interpreter has no network). Create "
+                    "one with raitbox.tooling.code_interpreter.create_code_interpreter("
+                    "network_mode='VPC', subnets=..., security_groups=...) and pass its "
+                    "id as template=."
+                )
+            params["filesystemConfigurations"] = filesystem_configurations(volume_mounts)
+        if certificates:
+            params["certificates"] = certificate_locations(certificates)
         client = client or cls._make_client(region_name, profile_name)
-        started = client.start_code_interpreter_session(
-            codeInterpreterIdentifier=identifier,
-            name=f"raitbox-{uuid.uuid4().hex[:8]}",
-            sessionTimeoutSeconds=timeout,
-        )
+        started = client.start_code_interpreter_session(**params)
         backend = cls(client, identifier, started["sessionId"], timeout, metadata)
         if envs:
             backend._seeded_env = dict(envs)
@@ -333,12 +406,32 @@ class AgentCoreCodeInterpreterBackend(Backend):
             {"path": path, "text": data} if isinstance(data, str) else {"path": path, "blob": data}
         )
         outcome = self._invoke_tool("writeFiles", {"content": [entry]})
+        if outcome.failed and path.startswith("/"):
+            # writeFiles only accepts workspace paths; absolute paths elsewhere
+            # (a volume mount such as /mnt/data) go through the interpreter.
+            raw = data.encode() if isinstance(data, str) else bytes(data)
+            outcome = self._invoke_tool(
+                "executeCode",
+                {
+                    "language": "python",
+                    "code": (
+                        "import base64 as _b, os as _o\n"
+                        f"_p = {path!r}\n"
+                        "_o.makedirs(_o.path.dirname(_p) or '/', exist_ok=True)\n"
+                        "with open(_p, 'wb') as _f:\n"
+                        f"    _f.write(_b.b64decode({base64.b64encode(raw).decode()!r}))\n"
+                        "del _b, _o, _p, _f\n"
+                    ),
+                },
+            )
         if outcome.failed:
-            raise SandboxException(f"could not write {path!r}: {outcome.content}")
+            raise SandboxException(f"could not write {path!r}: {outcome.stderr or outcome.content}")
         return WriteInfo(name=_leaf(path), type="file", path=path)
 
     def file_read(self, path: str, format: str = "text") -> str | bytearray:
         outcome = self._invoke_tool("readFiles", {"paths": [path]})
+        if (outcome.failed or not outcome.content) and path.startswith("/"):
+            return self._read_via_code(path, format)
         if outcome.failed or not outcome.content:
             raise FileNotFoundException(f"could not read {path!r}")
         resource = outcome.content[0].get("resource", {})
@@ -350,6 +443,27 @@ class AgentCoreCodeInterpreterBackend(Backend):
         if format in ("bytes", "bytearray"):
             return bytearray(payload.encode() if isinstance(payload, str) else payload)
         raise ValueError(f"unsupported read format: {format!r}")
+
+    def _read_via_code(self, path: str, format: str) -> str | bytearray:
+        """Read an absolute path outside the workspace (readFiles rejects it)."""
+        if format not in ("text", "bytes", "bytearray"):
+            raise ValueError(f"unsupported read format: {format!r}")
+        outcome = self._invoke_tool(
+            "executeCode",
+            {
+                "language": "python",
+                "code": (
+                    "import base64 as _b\n"
+                    f"with open({path!r}, 'rb') as _f:\n"
+                    "    print(_b.b64encode(_f.read()).decode())\n"
+                    "del _b, _f\n"
+                ),
+            },
+        )
+        if outcome.failed:
+            raise FileNotFoundException(f"could not read {path!r}: {outcome.stderr}")
+        raw = base64.b64decode(outcome.stdout.strip())
+        return raw.decode() if format == "text" else bytearray(raw)
 
     def file_list(self, path: str = "", depth: int = 1) -> list[EntryInfo]:
         outcome = self._invoke_tool("listFiles", {"directoryPath": path})

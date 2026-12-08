@@ -5,8 +5,10 @@ ARN) via the ``lambda-microvms`` boto3 client, then talks to the RaitBox agent
 server baked into that image over the VM's HTTPS endpoint.
 
 Lifecycle: ``run_microvm`` -> poll ``get_microvm`` until ``RUNNING`` -> mint an
-auth token -> issue HTTP calls. ``terminate_microvm`` on kill; suspend/resume is
-handled automatically by the image ``idlePolicy`` (``autoResumeEnabled``).
+auth token -> issue HTTP calls. ``terminate_microvm`` on kill. Idle VMs suspend
+and auto-resume per the ``idlePolicy``; ``Sandbox.pause()`` suspends explicitly
+(``suspend_microvm``, memory + disk preserved) and ``Sandbox.resume(id)`` /
+``Sandbox.connect(id)`` bring the same VM back (``resume_microvm``).
 
 Note: the ``lambda-microvms`` client requires a recent boto3 (>=1.43); older
 Lambda/runtime-bundled boto3 does not include it.
@@ -15,6 +17,7 @@ Lambda/runtime-bundled boto3 does not include it.
 from __future__ import annotations
 
 import base64
+import contextlib
 import time
 from collections.abc import Callable
 from typing import Any
@@ -41,8 +44,29 @@ from ..core.types import (
 from ._microvm_http import MicroVMHttpClient
 from .base import Backend
 
-_ALIVE_STATES = {"RUNNING", "SUSPENDED"}
+_ALIVE_STATES = {"RUNNING", "SUSPENDING", "SUSPENDED"}
 _DEAD_STATES = {"TERMINATED", "TERMINATING", "FAILED"}
+
+
+def _token_provider(
+    client: Any, microvm_id: str, ttl_minutes: int
+) -> Callable[[], tuple[str, float]]:
+    """Mint (and later re-mint) the JWE the MicroVM proxy requires."""
+
+    def provide() -> tuple[str, float]:
+        tok = client.create_microvm_auth_token(
+            microvmIdentifier=microvm_id,
+            expirationInMinutes=ttl_minutes,
+            allowedPorts=[{"allPorts": {}}],
+        )
+        return tok["authToken"]["X-aws-proxy-auth"], time.time() + ttl_minutes * 60
+
+    return provide
+
+
+def _is_not_found(exc: Exception) -> bool:
+    code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
+    return "NotFound" in code or "NotFound" in type(exc).__name__
 
 
 class MicroVMBackend(Backend):
@@ -89,6 +113,7 @@ class MicroVMBackend(Backend):
         ready_timeout: float = 120,
         volume_mounts: list[Any] | None = None,
         internet_access: bool | None = None,
+        template_version: str | None = None,
         **kwargs: Any,
     ) -> MicroVMBackend:
         if not template:
@@ -119,6 +144,9 @@ class MicroVMBackend(Backend):
                 "suspendedDurationSeconds": 3600,
             },
         }
+        if template_version:
+            # Pin an image version (default: the image's latest active version).
+            run_params["imageVersion"] = template_version
         if execution_role_arn:
             run_params["executionRoleArn"] = execution_role_arn
         if ingress_connectors:
@@ -135,7 +163,7 @@ class MicroVMBackend(Backend):
                     "file_system_id": m.volume_id,
                     "mount_path": m.mount_path,
                     "subpath": getattr(m, "subpath", None),
-                    "region": region_name,
+                    "region": region_name or client.meta.region_name,
                 }
                 for m in volume_mounts
             ]
@@ -150,18 +178,59 @@ class MicroVMBackend(Backend):
 
         cls._wait_running(client, microvm_id, ready_timeout)
 
-        def token_provider() -> tuple[str, float]:
-            tok = client.create_microvm_auth_token(
-                microvmIdentifier=microvm_id,
-                expirationInMinutes=token_ttl_minutes,
-                allowedPorts=[{"allPorts": {}}],
-            )
-            token = tok["authToken"]["X-aws-proxy-auth"]
-            return token, time.time() + token_ttl_minutes * 60
-
-        http = MicroVMHttpClient(endpoint, token_provider, port=app_port)
+        http = MicroVMHttpClient(
+            endpoint, _token_provider(client, microvm_id, token_ttl_minutes), port=app_port
+        )
         cls._wait_healthy(http, ready_timeout)
+        if volume_mounts:
+            cls._check_mounts(client, microvm_id, http, len(volume_mounts), ready_timeout)
         return cls(client, microvm_id, endpoint, template, http, timeout, metadata)
+
+    @staticmethod
+    def _check_mounts(
+        client: Any, microvm_id: str, http: MicroVMHttpClient, n: int, deadline_s: float = 120
+    ) -> None:
+        """Wait for the in-VM mounts; fail fast if any did not mount.
+
+        Never hand back a sandbox whose volume is really a plain local directory.
+        """
+        end = time.time() + deadline_s
+        reported: list[dict[str, Any]] | None = None
+        while True:
+            try:
+                reported = (http.get("/health", timeout=10).json() or {}).get("mounts")
+            except Exception:  # treat an unreadable report as a failure
+                reported = None
+            pending = reported is not None and any(m.get("pending") for m in reported)
+            if not pending or time.time() > end:
+                break
+            time.sleep(1)
+        if (
+            reported is not None
+            and len(reported) == n
+            and all(m.get("ok") and not m.get("pending") for m in reported)
+        ):
+            return
+        if reported is None:
+            detail = "the image's agent server does not report mounts (rebuild the image)"
+        else:
+            slow = f"still mounting after {deadline_s:.0f}s"
+            detail = (
+                "; ".join(
+                    f"{m.get('mount_path')}: {slow if m.get('pending') else m.get('error')}"
+                    for m in reported
+                    if not m.get("ok") or m.get("pending")
+                )
+                or f"{len(reported)} of {n} mounts reported"
+            )
+        with contextlib.suppress(Exception):
+            client.terminate_microvm(microvmIdentifier=microvm_id)
+        raise SandboxException(
+            f"microvm: volume mount failed ({detail}). In-VM EFS mounts need nfs-utils in "
+            "the image, build_image(os_capabilities=['ALL']) for mount privilege, and "
+            "egress_connectors=[a VPC connector in the file system's VPC] (see "
+            "raitbox.tooling.network). The sandbox was terminated."
+        )
 
     @classmethod
     def attach(
@@ -175,27 +244,68 @@ class MicroVMBackend(Backend):
         app_port: int = 8080,
         token_ttl_minutes: int = 30,
         timeout: int = 300,
+        ready_timeout: float = 120,
+        resume: bool = True,
         **kwargs: Any,
     ) -> MicroVMBackend:
         if client is None:
             session = boto3.Session(profile_name=profile_name, region_name=region_name)
             client = session.client("lambda-microvms")
         detail = client.get_microvm(microvmIdentifier=sandbox_id)
-        if detail.get("state") not in _ALIVE_STATES:
-            raise SandboxException(f"MicroVM {sandbox_id} is not alive: {detail.get('state')}")
+        state = detail.get("state")
+        if state not in _ALIVE_STATES:
+            raise SandboxException(f"MicroVM {sandbox_id} is not alive: {state}")
+        # Like E2B, connecting to a paused sandbox resumes it. Static lookups
+        # (Sandbox.is_running(id), kill(id), get_info(id)) pass resume=False.
+        if resume and state != "RUNNING":
+            cls._resume_and_wait(client, sandbox_id, state, ready_timeout)
         endpoint = detail["endpoint"]
-
-        def token_provider() -> tuple[str, float]:
-            tok = client.create_microvm_auth_token(
-                microvmIdentifier=sandbox_id,
-                expirationInMinutes=token_ttl_minutes,
-                allowedPorts=[{"allPorts": {}}],
-            )
-            return tok["authToken"]["X-aws-proxy-auth"], time.time() + token_ttl_minutes * 60
-
-        http = MicroVMHttpClient(endpoint, token_provider, port=app_port)
-        tmpl = template or detail.get("imageIdentifier", "")
+        http = MicroVMHttpClient(
+            endpoint, _token_provider(client, sandbox_id, token_ttl_minutes), port=app_port
+        )
+        tmpl = template or detail.get("imageArn") or detail.get("imageIdentifier", "")
         return cls(client, sandbox_id, endpoint, tmpl, http, timeout)
+
+    @classmethod
+    def native_resume(
+        cls,
+        sandbox_id: str,
+        *,
+        region_name: str | None = None,
+        profile_name: str | None = None,
+        client: Any | None = None,
+        ready_timeout: float = 120,
+        **kwargs: Any,
+    ) -> MicroVMBackend | None:
+        """Resume a suspended MicroVM; ``None`` if no such MicroVM exists."""
+        if client is None:
+            session = boto3.Session(profile_name=profile_name, region_name=region_name)
+            client = session.client("lambda-microvms")
+        try:
+            state = client.get_microvm(microvmIdentifier=sandbox_id).get("state")
+        except Exception as e:
+            if _is_not_found(e):
+                return None  # not a MicroVM id (e.g. an S3 snapshot id)
+            raise
+        if state not in _ALIVE_STATES:
+            return None  # e.g. the VM an S3 snapshot was taken from (now terminated)
+        backend = cls.attach(
+            sandbox_id,
+            region_name=region_name,
+            profile_name=profile_name,
+            client=client,
+            ready_timeout=ready_timeout,
+            **kwargs,
+        )
+        cls._wait_healthy(backend._http, ready_timeout)
+        return backend
+
+    @classmethod
+    def _resume_and_wait(cls, client: Any, microvm_id: str, state: str, deadline_s: float) -> None:
+        if state == "SUSPENDING":  # can't resume mid-suspend; let it settle first
+            cls._wait_state(client, microvm_id, "SUSPENDED", deadline_s)
+        client.resume_microvm(microvmIdentifier=microvm_id)
+        cls._wait_running(client, microvm_id, deadline_s)
 
     @classmethod
     def list_running(
@@ -228,16 +338,24 @@ class MicroVMBackend(Backend):
                 return infos
 
     @staticmethod
-    def _wait_running(client: Any, microvm_id: str, deadline_s: float) -> None:
+    def _wait_state(client: Any, microvm_id: str, target: str, deadline_s: float) -> None:
         end = time.time() + deadline_s
         while time.time() < end:
-            state = client.get_microvm(microvmIdentifier=microvm_id).get("state")
-            if state == "RUNNING":
+            got = client.get_microvm(microvmIdentifier=microvm_id)
+            state = got.get("state")
+            if state == target:
                 return
             if state in _DEAD_STATES:
-                raise SandboxException(f"MicroVM entered {state} before RUNNING")
+                reason = got.get("stateReason")
+                raise SandboxException(
+                    f"MicroVM entered {state} before {target}" + (f": {reason}" if reason else "")
+                )
             time.sleep(2)
-        raise TimeoutException(f"MicroVM {microvm_id} did not reach RUNNING in time")
+        raise TimeoutException(f"MicroVM {microvm_id} did not reach {target} in time")
+
+    @classmethod
+    def _wait_running(cls, client: Any, microvm_id: str, deadline_s: float) -> None:
+        cls._wait_state(client, microvm_id, "RUNNING", deadline_s)
 
     @staticmethod
     def _wait_healthy(http: MicroVMHttpClient, deadline_s: float) -> None:
@@ -265,11 +383,24 @@ class MicroVMBackend(Backend):
         self._killed = True
         return True
 
+    def supports_native_pause(self) -> bool:
+        return not self._killed
+
+    def native_pause(self, deadline_s: float = 120) -> None:
+        """Suspend the VM (memory + disk preserved) and wait for SUSPENDED."""
+        state = self._client.get_microvm(microvmIdentifier=self._microvm_id).get("state")
+        if state == "RUNNING":
+            self._client.suspend_microvm(microvmIdentifier=self._microvm_id)
+        elif state not in {"SUSPENDING", "SUSPENDED"}:  # idle policy may have suspended it
+            raise SandboxException(f"MicroVM {self._microvm_id} can't be paused: {state}")
+        self._wait_state(self._client, self._microvm_id, "SUSPENDED", deadline_s)
+
     def is_running(self) -> bool:
+        """True only while RUNNING; a suspended (paused) VM is resumable, not running."""
         if self._killed:
             return False
         state = self._client.get_microvm(microvmIdentifier=self._microvm_id).get("state")
-        return state in _ALIVE_STATES
+        return state == "RUNNING"
 
     def get_info(self) -> SandboxInfo:
         return SandboxInfo(

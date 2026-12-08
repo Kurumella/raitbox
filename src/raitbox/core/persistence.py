@@ -64,6 +64,20 @@ def save_snapshot(backend: Backend, *, bucket: str | None = None, path: str = ""
     return sandbox_id
 
 
+def snapshot_exists(sandbox_id: str, *, bucket: str | None = None) -> bool:
+    """True if an S3 snapshot is stored for ``sandbox_id`` (False if unknown/unreadable)."""
+    resolved = snapshot_bucket(bucket)
+    if not resolved:
+        return False
+    try:
+        resp = boto3.client("s3").list_objects_v2(
+            Bucket=resolved, Prefix=f"raitbox-snapshots/{sandbox_id}/", MaxKeys=1
+        )
+    except Exception:  # noqa: BLE001 - no access/bucket: treat as "no snapshot"
+        return False
+    return bool(resp.get("KeyCount") or resp.get("Contents"))
+
+
 def load_snapshot(backend: Backend, sandbox_id: str, *, bucket: str | None = None) -> None:
     """Restore files from an S3 snapshot into a (fresh) sandbox."""
     resolved = snapshot_bucket(bucket)

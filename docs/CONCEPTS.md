@@ -149,9 +149,13 @@ works without an async AWS SDK.
 - **`set_timeout`** extends a session's idle lifetime; **`connect(sandbox_id)`**
   reattaches to an existing one; **`Sandbox.list()`** enumerates running sandboxes
   (where the backend supports it).
-- **pause / resume** — `pause()` snapshots the workspace **files** to S3 and stops
-  the sandbox; `resume()` restores them into a fresh one. *Files survive; live
-  in-memory/kernel state does not.* A pragmatic "durable sandbox".
+- **pause / resume** — `pause()` returns an id and `resume(id)` brings the
+  sandbox back. How much survives depends on the substrate. A **MicroVM** is
+  suspended, so *memory, processes and disk all survive*. A **Runtime** session
+  with session storage is stopped and later reused, so *files under the
+  persistent mount survive*. Elsewhere (or with `bucket=`), the workspace
+  **files** go to S3 and are restored into a fresh sandbox, and *in-memory
+  state does not survive*.
 
 ---
 
@@ -159,8 +163,10 @@ works without an async AWS SDK.
 
 Only `microvm` has an **inbound** network path: each VM gets a per-VM HTTPS
 endpoint, so a server you start inside it is reachable via `get_host(port)`.
-Outbound internet (for `pip`/`git`) is controlled by **egress network connectors**
-(e.g. `INTERNET_EGRESS`). AgentCore backends have no ingress — retrieve results
+Outbound traffic is controlled by **egress network connectors**: the managed
+`INTERNET_EGRESS` connector for the internet (`pip`/`git`), or a VPC egress
+connector you create (`raitbox.tooling.network.create_network_connector`) for
+private resources in your VPC, such as an EFS file system. AgentCore backends have no ingress — retrieve results
 with `files.read()` instead.
 
 ---
@@ -222,7 +228,10 @@ unaffected, and each raises `NotSupportedError` on backends that can't provide i
   system (bring-your-own resource; RaitBox mounts, it does not provision).
   `Sandbox.create_volume(name, file_system_id=...)` / `Sandbox.list_volumes()`
   register/enumerate; `volume_mounts=[VolumeMount(fs_id, "/data", subpath=...)]`
-  NFS-mounts them at VM start via the `/run` hook. `microvm` only.
+  NFS-mounts them after the VM boots and `Sandbox.create` waits until they are
+  mounted. The image needs `nfs-utils` and `os_capabilities=["ALL"]`, and the VM
+  a VPC egress connector into the file system's VPC (`egress_connectors=`).
+  `microvm` (and the Code Interpreter via the service).
 - **Secrets** — `secrets={ENV: ref}` where `ref` is `secretsmanager:<id>[::<json-key>]`,
   `ssm:<name>`, or a literal. Resolved at start via the AWS credential chain and
   merged into `envs` (explicit `envs` win on clash; nothing is logged). All
@@ -258,7 +267,7 @@ unaffected, and each raises `NotSupportedError` on backends that can't provide i
 - **MCP server** — `python -m raitbox.mcp` (needs `raitbox[mcp]`) exposes sandbox
   operations (create/run_code/run_command/files/kill) as MCP tools so clients
   like Claude Desktop can drive sandboxes. `RaitboxTools` holds the logic;
-  `build_server()` wires it to `FastMCP`.
+  `build_server()` wires it to an MCP server (`MCPServer` on mcp 2.x, `FastMCP` on 1.x).
 - **Observability** — off by default and dependency-free. Call
   `observability.configure(service_name=...)` (or set `RAITBOX_TRACING=1` with
   `opentelemetry-api` installed) and create/run_code/run_command emit OTel spans

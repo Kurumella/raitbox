@@ -14,6 +14,7 @@ Env vars (see docs/INTEGRATION.md):
   RAITBOX_IT_EXECUTION_ROLE  (optional) MicroVM execution role ARN
   RAITBOX_IT_EGRESS          (optional) egress network-connector ARN
   RAITBOX_IT_RUNTIME_ARN     agentRuntimeArn for the agentcore-runtime backend
+  RAITBOX_IT_BROWSER         set to 1 to run the agentcore-browser live test
 """
 
 from __future__ import annotations

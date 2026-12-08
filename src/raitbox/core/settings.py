@@ -23,6 +23,8 @@ _ALIASES = {
     "microvm": "microvm",
     "lambda-microvm": "microvm",
     "lambda": "microvm",
+    "agentcore-browser": "agentcore-browser",
+    "browser": "agentcore-browser",
 }
 
 

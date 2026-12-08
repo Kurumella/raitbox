@@ -1,0 +1,31 @@
+# RaitBox sandbox image for Amazon Bedrock AgentCore Runtime (platform V2).
+#
+# Build for the runtime's CPU architecture (ARM64 is the default; pass
+# --platform linux/amd64 for an X86_64 runtime), push to ECR, then:
+#   raitbox.tooling.deploy_runtime.deploy_runtime(container_uri=..., ...)
+#
+#   docker buildx build --platform linux/arm64 -f Dockerfile.runtime \
+#       -t <acct>.dkr.ecr.<region>.amazonaws.com/raitbox-runtime:latest --push .
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023
+
+# Platform V2 restores every session from one snapshot. Swap in the
+# snapshot-safe OpenSSL, which reseeds its RNG after a restore, so TLS keys and
+# random values are not shared across sessions.
+RUN dnf swap -y openssl-libs openssl-snapsafe-libs \
+    && dnf install -y python3.12 python3.12-pip git tar gzip unzip findutils \
+        procps-ng which shadow-utils \
+    && dnf clean all \
+    && ln -sf /usr/bin/python3.12 /usr/local/bin/python3 \
+    && ln -sf /usr/bin/python3.12 /usr/local/bin/python
+
+WORKDIR /opt/raitbox
+COPY runtime_server.py ./runtime_server.py
+
+# >>> raitbox custom layers <<<
+
+ENV PYTHONUNBUFFERED=1
+EXPOSE 8080
+
+# 0.0.0.0 is the AgentCore service contract: the runtime's authenticated proxy
+# is the only ingress, and this container publishes nothing itself.
+CMD ["python3.12", "/opt/raitbox/runtime_server.py", "--host", "0.0.0.0", "--port", "8080"]

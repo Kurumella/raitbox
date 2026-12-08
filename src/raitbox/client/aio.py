@@ -335,4 +335,6 @@ class AsyncSandbox:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        await self.kill()
+        # A natively paused sandbox is kept on purpose; only kill() destroys it.
+        if not await asyncio.to_thread(self._sbx._still_paused):
+            await self.kill()

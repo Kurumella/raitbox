@@ -114,7 +114,7 @@ Own implementation; API shapes verified against the live AWS service models
 - `commands.run` -> `executeCommand`; **pty quirk**: merged stdout+stderr arrive in `structuredContent.stderr`; expose as `.stdout`; raise `CommandExitException` on non-zero.
 - files -> `writeFiles/readFiles/listFiles/removeFiles` (native dict `arguments`, text/blob).
 - kill -> `stop_code_interpreter_session`. `get_host` -> `NotSupportedError`.
-- pause/resume -> S3 file snapshot (`snapshot.py`); files survive, kernel memory does not.
+- pause/resume -> S3 file snapshot (`core/persistence.py`); files survive, kernel memory does not. (`microvm` pauses natively with `suspend_microvm`; `agentcore-runtime` with session storage stops and reuses the session.)
 
 ### 4b. `agentcore-runtime`  (control `bedrock-agentcore-control`, data `bedrock-agentcore`)
 - create -> caller supplies an existing `agentRuntimeArn` via `template=` (creating a runtime
